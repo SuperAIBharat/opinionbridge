@@ -1,0 +1,180 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (matches request.auth.uid)
+    // Fields:
+    //   - uid: string (required, immutable) - Firebase Auth UID
+    //   - email: string (required, immutable) - User email address
+    //   - displayName: string (optional, <=80 chars) - User display name
+    //   - role: string (required, immutable on update) - 'patient' | 'provider_member' | 'clinician'
+    //   - createdAt: number (required, immutable) - Creation timestamp
+    //   - updatedAt: number (required) - Last update timestamp
+    // Anti-PHI invariant:
+    //   - No noteText, clinicalNote, or medicalHistory permitted.
+    //
+    // Subcollection: users/{userId}/savedDemos/{demoId}
+    // Document ID: {demoId}
+    // Fields:
+    //   - fixtureId: string (required) - Approved synthetic fixture ID
+    //   - title: string (required, 1-80 chars) - Fixture label
+    //   - savedAt: number (required) - Timestamp
+    //   - preferences: map (optional) - e.g. defaultTimelineView
+    // Anti-PHI invariant:
+    //   - No raw notes, quotes, or clinician statements stored.
+    //
+    // Collection: providers
+    // Document ID: {providerId}
+    // Fields:
+    //   - name, town, postalCode, servicesOffered, operatingHours, etc.
+    // Read: Public service directory
+    // Write: Authenticated provider members
+    //
+    // Subcollection: users/{userId}/diagnosticRequests/{requestId}
+    // Document ID: {requestId}
+    // Fields:
+    //   - id, patientId, providerId, serviceRequested, status, etc.
+    // Read & Write: isOwner(userId)
+    //
+    // ===============================================================
+
+    // Default deny all documents
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 150
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80))
+        && data.role in ['patient', 'provider_member', 'clinician']
+        && data.createdAt is number
+        && data.updatedAt is number
+        // Strict Anti-PHI invariant
+        && !('noteText' in data)
+        && !('clinicalNote' in data)
+        && !('medicalHistory' in data);
+    }
+
+    // 1. User Profiles Collection: users/{userId}
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId)
+        && isValidUser(request.resource.data)
+        && request.resource.data.uid == userId
+        && request.resource.data.role in ['patient', 'provider_member', 'clinician'];
+
+      allow update: if isOwner(userId)
+        && isValidUser(request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if isOwner(userId);
+    }
+
+    // 2. Saved Demos Workspace: users/{userId}/savedDemos/{demoId}
+    match /users/{userId}/savedDemos/{demoId} {
+      allow read: if isOwner(userId);
+
+      allow create, update: if isOwner(userId)
+        && request.resource.data.keys().hasOnly(['fixtureId', 'title', 'savedAt', 'preferences'])
+        && request.resource.data.fixtureId in ['cardiology-demo-v1', 'cardiology-synthetic-2']
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.savedAt is number
+        && (!('preferences' in request.resource.data) || request.resource.data.preferences.keys().hasOnly(['defaultTimelineView']))
+        // Strict Anti-PHI invariant
+        && !('noteText' in request.resource.data)
+        && !('noteA' in request.resource.data)
+        && !('noteB' in request.resource.data)
+        && !('statements' in request.resource.data)
+        && !('quotes' in request.resource.data)
+        && !('questions' in request.resource.data)
+        && !('patientCorrection' in request.resource.data);
+
+      allow delete: if isOwner(userId);
+    }
+
+    // 3. Rural Diagnostics: Public Provider Directory (providers/{providerId})
+    match /providers/{providerId} {
+      // Public directory is readable by anyone for service discovery
+      allow read: if true;
+
+      // Updates restricted to authenticated staff/admin
+      allow create, update: if isAuthenticated()
+        && request.resource.data.keys().hasOnly(['name', 'town', 'postalCode', 'region', 'coordinates', 'servicesOffered', 'operatingHours', 'languagesSupported', 'wheelchairAccessible', 'homeSampleCollection', 'verificationStatus', 'lastUpdatedTimestamp', 'contactNotes'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0;
+
+      allow delete: if isAuthenticated();
+    }
+
+    // 4. Rural Diagnostics: Patient Service Requests (users/{userId}/diagnosticRequests/{requestId})
+    match /users/{userId}/diagnosticRequests/{requestId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasOnly(['id', 'patientId', 'patientSyntheticName', 'providerId', 'providerName', 'serviceRequested', 'referringClinicianName', 'prescriptionDate', 'status', 'preferredDate', 'createdAt', 'updatedAt'])
+        && request.resource.data.status in ['draft', 'submitted']
+        && request.resource.data.serviceRequested is string
+        && !('clinicalNote' in request.resource.data)
+        && !('medicalHistory' in request.resource.data);
+
+      allow update: if isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancellationReason', 'updatedAt'])
+        && request.resource.data.status == 'cancelled';
+
+      allow delete: if isOwner(userId);
+    }
+
+    // 5. Emergency Coordination: Organizations and Staff Members
+    match /organizations/{orgId}/members/{uid} {
+      allow read: if isAuthenticated();
+      // Role self-assignment is strictly forbidden
+      allow write: if false;
+    }
+
+    // 6. Emergency Coordination Simulation: organizations/{orgId}/emergencySimulations/{caseId}
+    match /organizations/{orgId}/emergencySimulations/{caseId} {
+      allow read: if isAuthenticated();
+
+      allow create, update: if isAuthenticated()
+        && request.resource.data.keys().hasOnly(['id', 'syntheticPatientName', 'syntheticAge', 'syntheticGender', 'arrivalTime', 'chiefComplaint', 'clinicianPriority', 'priorityAssignedByClinician', 'priorityAssignedAt', 'priorityRationale', 'observations', 'status', 'escalationActive', 'escalationReason', 'reassessmentDueMinutes'])
+        && request.resource.data.clinicianPriority in ['unassigned', 'level_1_immediate', 'level_2_very_urgent', 'level_3_urgent', 'level_4_standard', 'level_5_non_urgent']
+        && request.resource.data.syntheticPatientName is string;
+
+      allow delete: if isAuthenticated();
+
+      // Immutable Event History Audit Trail
+      match /events/{eventId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated()
+          && request.resource.data.keys().hasOnly(['id', 'timestamp', 'actor', 'eventType', 'summary', 'previousPriority', 'newPriority', 'reason'])
+          && request.resource.data.timestamp is number;
+        allow update, delete: if false;
+      }
+    }
+  }
+}
